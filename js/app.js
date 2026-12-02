@@ -590,6 +590,7 @@ function openAddMenu() {
       <button class="add-opt" data-act="scanQR">${icon('qr', 24)}<b>QR на чеке</b><span>все позиции и цены</span></button>
       <label class="add-opt">${icon('camera', 24)}<b>Фото чека</b><span>распознаю сам</span><input type="file" accept="image/*" hidden data-change="photoReceipt"></label>
       <button class="add-opt" data-act="importStatement">${icon('file', 24)}<b>Выписка</b><span>Kaspi, Нурбанк</span></button>
+      <button class="add-opt" data-act="pasteText">${icon('copy', 24)}<b>Текст чека</b><span>вставь скопированный</span></button>
     </div>`, { cls: 'short' });
 }
 
@@ -685,6 +686,7 @@ function renderEditor(wrap, keepValues = false) {
         <label class="btn ghost small">${icon('camera', 16)} ${F.photoUrl ? 'Заменить фото' : 'Прикрепить фото'}<input type="file" accept="image/*" hidden data-change="attachPhoto"></label>
         ${F.photoUrl ? `<button class="btn ghost small" data-act="recognize">${icon('bolt', 16)} Распознать</button><button class="btn ghost small icon-only" data-act="removePhoto" aria-label="Удалить фото">${icon('trash', 16)}</button>` : ''}
         <button class="btn ghost small" data-act="scanQRForm">${icon('qr', 16)} QR</button>
+        <button class="btn ghost small" data-act="pasteText">${icon('copy', 16)} Текст</button>
       </div>
       ${r.fiscal ? `<div class="fiscal-note">${icon('check', 14)} Фискальный чек ${esc(r.fiscal.i || '')}${r.fiscal.url ? ` · <a href="${esc(r.fiscal.url)}" target="_blank" rel="noopener">открыть в ОФД</a>` : ''}</div>` : ''}
     </div>
@@ -811,6 +813,38 @@ async function recognizePhoto(wrap, img, blob) {
     if (F) { F.loading = null; renderEditor(wrap, true); }
     toast(e.message || 'Не удалось распознать', 'err');
   }
+}
+
+// ---------- Текст чека: вставка и разбор ----------
+function openPasteSheet(target) {
+  if (!target && sheets.length) closeSheet();
+  const w = openSheet(`
+    <div class="sheet-head"><button class="link" data-act="closeSheet">Отмена</button><b>Текст чека</b><button class="link strong" data-act="parseText">Разобрать</button></div>
+    <p class="note">Скопируй текст чека (со страницы ОФД, из письма или сообщения) и вставь сюда. Позиции, цены, сумму и дату я найду сам. Ссылку из QR-кода тоже можно вставить.</p>
+    <textarea id="pasteArea" class="paste-area" rows="12" placeholder="Вставь текст чека…" autocapitalize="off" spellcheck="false"></textarea>
+    <button class="btn ghost wide" data-act="pasteClipboard">${icon('copy', 18)} Вставить из буфера</button>
+    <div class="sheet-space"></div>`, { cls: 'tall' });
+  w._target = target;
+  setTimeout(() => $('#pasteArea', w)?.focus(), 350);
+}
+
+async function applyParsedText(wrap, res, fiscal) {
+  if (!F) return;
+  readForm(wrap);
+  if (fiscal) {
+    F.rec.fiscal = { i: fiscal.i, f: fiscal.f, s: fiscal.s, t: fiscal.t, url: fiscal.url };
+    F.rec.hash = `fiscal:${fiscal.f}:${fiscal.i}`;
+    F.rec.source = 'qr';
+    if (fiscal.date) F.rec.occurred_at = fiscal.date.toISOString();
+  } else if (res.date) F.rec.occurred_at = res.date.toISOString();
+  if (fiscal?.amount) F.rec.amount = fiscal.amount; else if (res.amount) F.rec.amount = res.amount;
+  if (res.merchant && !F.rec.merchant) F.rec.merchant = res.merchant;
+  if (res.items.length) F.items = res.items.map((i) => ({ id: D.uuid(), name: i.name, qty: i.qty, unit: i.unit, price: i.price, total: i.total }));
+  if (!F.userPickedCat) F.rec.category_id = D.guessCategory(F.rec.merchant, S.learned) || (res.items.length > 1 ? 'food' : F.rec.category_id);
+  if (!fiscal && F.rec.source === 'manual') F.rec.source = 'ocr';
+  renderEditor(wrap);
+  if (res.items.length) toast(`Найдено ${plural(res.items.length, 'позиция', 'позиции', 'позиций')}. Проверь названия и цены.`);
+  else toast('Сумма и дата найдены, а позиции — нет. Добавь их вручную.', 'err');
 }
 
 // ---------- QR ----------
@@ -1224,6 +1258,25 @@ const actions = {
   openTx: (el) => { const t = S.transactions.find((x) => x.id === el.dataset.id); if (t) openTxEditor(t); },
   openProduct: (el) => openProduct(el.dataset.key),
   newTx: () => { closeSheet(); openTxEditor(); },
+  pasteText: () => openPasteSheet(F ? topSheet() : null),
+  pasteClipboard: async () => {
+    try { const t = await navigator.clipboard.readText(); if (!t) { toast('Буфер пуст', 'err'); return; } $('#pasteArea', topSheet()).value = t; }
+    catch { toast('Нет доступа к буферу. Нажми в поле и выбери «Вставить».', 'err'); }
+  },
+  parseText: async () => {
+    const w = topSheet();
+    const text = $('#pasteArea', w).value.trim();
+    if (!text) { toast('Вставь текст чека', 'err'); return; }
+    const link = PR.findFiscalLink(text);
+    const fiscal = link ? PR.parseFiscalQR(link) : null;
+    const res = PR.parseReceiptText(text);
+    if (!res.items.length && !res.amount && !fiscal) { toast('Не нашёл позиции и сумму. Проверь, что скопирован весь чек.', 'err'); return; }
+    const target = w._target;
+    closeSheet();
+    const ed = target || openTxEditor(null, { source: 'ocr' });
+    if (fiscal && !res.items.length && !res.amount) { await applyFiscal(ed, fiscal); return; }
+    await applyParsedText(ed, res, fiscal);
+  },
   scanQR: () => { if (sheets.length) closeSheet(); openScanner(); },
   scanQRForm: () => { const w = topSheet(); readForm(w); openScanner(w); },
   qrManualGo: () => { const v = $('#qrManual', topSheet())?.value; const forForm = topSheet()._forForm; closeSheet(); handleQRText(v || '', forForm); },
