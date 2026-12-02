@@ -536,7 +536,7 @@ function toast(msg, kind = '') {
   const el = $('#toast');
   el.textContent = msg; el.className = 'toast show ' + kind;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.className = 'toast ' + kind; }, 2800);
+  toastTimer = setTimeout(() => { el.className = 'toast ' + kind; }, kind === 'err' ? 9000 : 2800);
 }
 
 function localInputValue(d) {
@@ -848,10 +848,10 @@ async function applyFiscal(wrap, fiscal) {
       if (!F.userPickedCat) F.rec.category_id = D.guessCategory(F.rec.merchant, S.learned) || (res.items?.length > 1 ? 'food' : null);
       toast(res.items?.length ? `Загружено ${plural(res.items.length, 'позиция', 'позиции', 'позиций')}` : 'Чек найден');
     } else {
-      toast('ОФД не отдал позиции — сумма и дата сохранены из QR', 'err');
+      toast('ОФД: ' + (res?.error || 'нет позиций') + '. Сумма и дата сохранены из QR.', 'err');
     }
   } catch (e) {
-    toast('ОФД недоступен — сумма и дата сохранены из QR', 'err');
+    toast('Функция чеков: ' + (e.message || e) + '. Сумма и дата сохранены из QR.', 'err');
   }
   if (F) { F.loading = null; renderEditor(wrap); }
 }
