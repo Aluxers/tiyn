@@ -266,3 +266,7 @@ button.row:active,label.row:active{background:var(--fill)}
 
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 .insight .row-title{white-space:normal}
+
+.paste-area{width:100%;min-height:240px;border:1px solid var(--line);background:var(--card);border-radius:14px;padding:12px;font:14px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink);resize:vertical;outline:0}
+.paste-area:focus{border-color:var(--accent)}
+.add-opt:last-child:nth-child(odd){grid-column:1/-1;min-height:84px}
