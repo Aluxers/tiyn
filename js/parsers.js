@@ -128,10 +128,12 @@ export async function ocrImage(blob, onProgress) {
 const qtyNum = (s) => { const v = parseFloat(String(s).replace(/\s/g, '').replace(',', '.')); return isNaN(v) ? NaN : v; };
 const SKIP = /итог|всего|сдач|налич|безналич|банков|оплат|ндс|налог|фискал|чек\b|касс|смен|\bбин\b|икн|ккм|рнм|адрес|www|http|кассир|получен|номер|признак|скидк|округл|барлы|жиыны|төлем|қызмет|продажа|приход|товар\b|наименование|кол-во|цена\b|сумма\b|ТОО|ИП\b/i;
 const UNIT = '(?:шт|кг|л|уп|г|гр|м|пач|бут|дана|литр)';
+const MONEY = '(?:\\d{1,3}(?: \\d{3})+|\\d+)[.,]\\d{1,2}(?!\\d)';
+const MONEY2 = '(?:\\d{1,3}(?: \\d{3})+|\\d+)[.,]\\d{2}(?!\\d)';
 // «2 x 520,00 [= 1040,00]»
-const RE_QP = new RegExp(`(\\d+(?:[.,]\\d+)?)\\s*(?:\\(?\\s*(${UNIT})\\.?\\s*\\)?)?\\s*[xх×*]\\s*(\\d[\\d ]*[.,]\\d{1,2})(?:\\s*(?:=|₸|тг|\\s)\\s*(\\d[\\d ]*[.,]\\d{1,2}))?`, 'i');
+const RE_QP = new RegExp(`(\\d+(?:[.,]\\d+)?)\\s*(?:\\(?\\s*(${UNIT})\\.?\\s*\\)?)?\\s*[xх×*]\\s*(${MONEY})(?:\\s*(?:=|₸|тг|\\s)\\s*(${MONEY}))?`, 'i');
 // «520,00 x 2 [шт] [= 1040,00]»
-const RE_PQ = new RegExp(`(\\d[\\d ]*[.,]\\d{2})\\s*[xх×*]\\s*(\\d+(?:[.,]\\d{1,3})?)\\s*(?:\\(?\\s*(${UNIT})\\.?\\s*\\)?)?(?:\\s*(?:=|₸|тг|\\s)\\s*(\\d[\\d ]*[.,]\\d{1,2}))?`, 'i');
+const RE_PQ = new RegExp(`(${MONEY2})\\s*[xх×*]\\s*(\\d+(?:[.,]\\d{1,3})?)\\s*(?:\\(?\\s*(${UNIT})\\.?\\s*\\)?)?(?:\\s*(?:=|₸|тг|\\s)\\s*(${MONEY}))?`, 'i');
 
 function matchQtyPrice(line) {
   const out = [];
@@ -150,13 +152,14 @@ function matchQtyPrice(line) {
   return good.find((c) => c.sum) || good[0];
 }
 
-const cleanName = (s) => s.replace(/^\s*\d{1,3}\s*[.)]\s*/, '').replace(/[|_=]+/g, ' ').replace(/\s+/g, ' ').trim();
-const isNameLike = (s) => /[A-Za-zА-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі]{3,}/.test(s) && !SKIP.test(s);
+const cleanName = (s) => s.replace(/^\s*\d{1,3}\s*[.)]\s*/, '').replace(/^\s*\d{6,14}\s+/, '').replace(/[|_=]+/g, ' ').replace(/\s+/g, ' ').trim();
+const isNameLike = (s) => /[A-Za-zА-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі]{3,}/.test(s) && !SKIP.test(s) && !/GTIN|NTIN/i.test(s);
+const hasBarcode = (s) => /^\s*(?:\d{1,3}\s*[.)]\s*)?\d{6,14}\s+\S/.test(s);
 
 export function parseReceiptText(text) {
   const lines = String(text).split(/\r?\n/).map((l) => l.replace(/[  ]/g, ' ').replace(/\s+/g, ' ').trim()).filter(Boolean);
   const res = { merchant: null, amount: null, date: null, items: [] };
-  const NUM = '(\\d[\\d ]*[.,]\\d{2})';
+  const NUM = `(${MONEY2})`;
 
   // магазин
   const org = lines.slice(0, 12).find((l) => /(ТОО|ИП|АО|TOO|LLP)\b/i.test(l))
@@ -181,9 +184,9 @@ export function parseReceiptText(text) {
     let name = cleanName(lines[i].slice(0, c.index));
     for (let k = 1; (name.length < 3 || !isNameLike(name)) && k <= 2 && i - k >= 0; k++) {
       const prev = cleanName(lines[i - k]);
-      if (isNameLike(prev)) { name = prev; break; }
+      if (isNameLike(prev) || (hasBarcode(lines[i - k]) && /[A-Za-zА-Яа-яЁё]{3,}/.test(prev))) { name = prev; break; }
     }
-    if (!isNameLike(name)) continue;
+    if (!isNameLike(name) && !/[A-Za-zА-Яа-яЁё]{3,}/.test(name)) continue;
     const total = c.sum || Math.round(c.price * c.qty * 100) / 100;
     res.items.push({ name: name.slice(0, 80), qty: c.qty, unit: c.unit, price: c.price, total });
   }
