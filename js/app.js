@@ -2,7 +2,7 @@ import * as db from './db.js';
 import * as D from './data.js';
 import * as C from './charts.js';
 import * as PR from './parsers.js';
-import { cloud, initCloud, signIn, signUp, signOut, syncNow, getIngestToken, rotateIngestToken, receiptUrl, fetchOfd } from './sync.js';
+import { cloud, initCloud, signIn, signUp, signOut, syncNow, getIngestToken, rotateIngestToken, receiptUrl, fetchOfd, normalizeNames } from './sync.js';
 import { makeDemo } from './demo.js';
 
 const { icon, money, esc } = D;
@@ -20,6 +20,7 @@ const S = {
   opsFilter: { q: '', kind: 'all', cat: null, month: null, limit: 120 },
   prodSort: 'recent', prodQ: '',
   learned: new Map(),
+  aliases: {},
 };
 
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -100,6 +101,7 @@ async function boot() {
   if (!S.categories.length) await saveMany('categories', D.DEFAULT_CATEGORIES.map((x) => ({ ...x })));
   S.view = ls.get('view', 'overview');
   rebuildLearned();
+  S.aliases = await db.getMeta('aliases', {}) || {};
 
   const params = new URLSearchParams(location.search);
   if (params.has('demo') && !S.transactions.length) await loadDemo(true);
@@ -691,7 +693,7 @@ function renderEditor(wrap, keepValues = false) {
       ${r.fiscal ? `<div class="fiscal-note">${icon('check', 14)} Фискальный чек ${esc(r.fiscal.i || '')}${r.fiscal.url ? ` · <a href="${esc(r.fiscal.url)}" target="_blank" rel="noopener">открыть в ОФД</a>` : ''}</div>` : ''}
     </div>
 
-    <h3 class="sub-h">Позиции <span class="muted">${F.items.length ? '· ' + money(itemsSum, { exact: true }) : ''}</span></h3>
+    <h3 class="sub-h sub-h-row"><span>Позиции <span class="muted">${F.items.length ? '· ' + money(itemsSum, { exact: true }) : ''}</span></span>${F.items.length ? `<button class="link small-link" data-act="improveNames">${icon('bolt', 14)} Умные названия</button>` : ''}</h3>
     <div class="items-edit">
       ${F.items.map((it, i) => `<div class="item-row">
         <input class="i-name" placeholder="Товар" value="${esc(it.name)}">
@@ -804,10 +806,11 @@ async function recognizePhoto(wrap, img, blob) {
     if (res.amount && !F.rec.amount) F.rec.amount = res.amount;
     if (res.merchant && !F.rec.merchant) F.rec.merchant = res.merchant;
     if (res.date) F.rec.occurred_at = res.date.toISOString();
-    if (res.items.length) F.items = res.items.map((i) => ({ ...i, id: D.uuid() }));
+    if (res.items.length) F.items = res.items.map(mkItem);
     if (!F.userPickedCat) F.rec.category_id = D.guessCategory(F.rec.merchant, S.learned) || (res.items.length ? 'food' : F.rec.category_id);
     F.rec.source = F.rec.source === 'manual' ? 'ocr' : F.rec.source;
     F.loading = null; renderEditor(wrap);
+    if (res.items.length) setTimeout(() => improveItems(wrap), 50);
     toast(res.amount || res.items.length ? `Распознано: ${res.items.length ? plural(res.items.length, 'позиция', 'позиции', 'позиций') : 'сумма'}. Проверь данные.` : 'Текст не распознан чётко — заполни вручную', res.amount ? '' : 'err');
   } catch (e) {
     if (F) { F.loading = null; renderEditor(wrap, true); }
@@ -839,12 +842,58 @@ async function applyParsedText(wrap, res, fiscal) {
   } else if (res.date) F.rec.occurred_at = res.date.toISOString();
   if (fiscal?.amount) F.rec.amount = fiscal.amount; else if (res.amount) F.rec.amount = res.amount;
   if (res.merchant && !F.rec.merchant) F.rec.merchant = res.merchant;
-  if (res.items.length) F.items = res.items.map((i) => ({ id: D.uuid(), name: i.name, qty: i.qty, unit: i.unit, price: i.price, total: i.total }));
+  if (res.items.length) F.items = res.items.map(mkItem);
   if (!F.userPickedCat) F.rec.category_id = D.guessCategory(F.rec.merchant, S.learned) || (res.items.length > 1 ? 'food' : F.rec.category_id);
   if (!fiscal && F.rec.source === 'manual') F.rec.source = 'ocr';
   renderEditor(wrap);
-  if (res.items.length) toast(`Найдено ${plural(res.items.length, 'позиция', 'позиции', 'позиций')}. Проверь названия и цены.`);
+  if (res.items.length) { toast(`Найдено ${plural(res.items.length, 'позиция', 'позиции', 'позиций')}. Проверь названия и цены.`); improveItems(wrap); }
   else toast('Сумма и дата найдены, а позиции — нет. Добавь их вручную.', 'err');
+}
+
+// ---------- Названия товаров: локальная чистка + ИИ ----------
+function mkItem(i) {
+  const key = D.normName(i.name);
+  const al = S.aliases[key];
+  return { id: D.uuid(), name: al ? fmtAlias(al) : D.prettyLocal(i.name), _raw: i.name, _ai: !!al, qty: i.qty, unit: i.unit, price: i.price, total: i.total };
+}
+const fmtAlias = (al) => (al.size ? `${al.name}, ${D.fmtSize(al.size, al.unit || 'шт')}` : al.name);
+
+async function improveItems(wrap, manual = false) {
+  if (!F) return;
+  readForm(wrap);
+  const todo = F.items.filter((it) => it.name && (manual || !it._ai));
+  if (!todo.length) return;
+  // сначала — то, что уже знаем (память названий)
+  const unknown = [];
+  for (const it of todo) {
+    const key = D.normName(it._raw || it.name);
+    const al = S.aliases[key];
+    if (al) { it.name = fmtAlias(al); it._ai = true; } else unknown.push(it);
+  }
+  if (!unknown.length) { renderEditor(wrap); return; }
+  if (!cloud.user) { if (manual) toast('Для умных названий войди в аккаунт: Ещё → Облако', 'err'); renderEditor(wrap); return; }
+  F.loading = 'Уточняю названия товаров…'; renderEditor(wrap);
+  try {
+    const raws = [...new Set(unknown.map((it) => it._raw || it.name))].slice(0, 60);
+    const out = await normalizeNames(raws);
+    raws.forEach((r, k) => {
+      const o = out[k]; if (!o?.name) return;
+      S.aliases[D.normName(r)] = { name: String(o.name).trim(), size: Number(o.size) > 0 ? Number(o.size) : null, unit: o.unit || null };
+    });
+    await db.setMeta('aliases', S.aliases);
+    if (!F) return;
+    readForm(wrap);
+    for (const it of F.items) {
+      const al = S.aliases[D.normName(it._raw || it.name)];
+      if (al && it.name && !it._ai) { it.name = fmtAlias(al); it._ai = true; }
+      else if (al && manual) { it.name = fmtAlias(al); it._ai = true; }
+    }
+    F.loading = null; renderEditor(wrap);
+    toast('Названия уточнены');
+  } catch (e) {
+    if (F) { F.loading = null; renderEditor(wrap); }
+    toast('ИИ-названия: ' + (e.message || e), 'err');
+  }
 }
 
 // ---------- QR ----------
@@ -878,9 +927,10 @@ async function applyFiscal(wrap, fiscal) {
     if (res?.ok) {
       if (res.merchant) F.rec.merchant = cleanOrg(res.merchant);
       if (res.total) F.rec.amount = res.total;
-      if (res.items?.length) F.items = res.items.map((i) => ({ id: D.uuid(), name: i.name, qty: i.qty, unit: i.unit, price: i.price, total: i.total }));
+      if (res.items?.length) F.items = res.items.map(mkItem);
       if (!F.userPickedCat) F.rec.category_id = D.guessCategory(F.rec.merchant, S.learned) || (res.items?.length > 1 ? 'food' : null);
       toast(res.items?.length ? `Загружено ${plural(res.items.length, 'позиция', 'позиции', 'позиций')}` : 'Чек найден');
+      if (res.items?.length) setTimeout(() => improveItems(wrap), 50);
     } else {
       toast('ОФД: ' + (res?.error || 'нет позиций') + '. Сумма и дата сохранены из QR.', 'err');
     }
@@ -1277,6 +1327,7 @@ const actions = {
     if (fiscal && !res.items.length && !res.amount) { await applyFiscal(ed, fiscal); return; }
     await applyParsedText(ed, res, fiscal);
   },
+  improveNames: () => improveItems(topSheet(), true),
   scanQR: () => { if (sheets.length) closeSheet(); openScanner(); },
   scanQRForm: () => { const w = topSheet(); readForm(w); openScanner(w); },
   qrManualGo: () => { const v = $('#qrManual', topSheet())?.value; const forForm = topSheet()._forForm; closeSheet(); handleQRText(v || '', forForm); },
