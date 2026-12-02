@@ -245,3 +245,32 @@ export function personalInflation(stats) {
   for (const s of eligible) { const weight = s.spent; w += weight; acc += s.change * weight; }
   return { value: acc / w, n: eligible.length };
 }
+
+// ---------- Локальная чистка названия товара (без ИИ, мгновенно) ----------
+const LET = 'A-Za-zА-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі';
+const PACK_END = /\s+(?:ФЛ\/П|П\/П|Б\/Т|Ш\/[ҚК]|Т\/[ҚК]|Т\/Д|ГР\/УП|Г\/П|Д\/П|Ж\/Б|С\/Б|НАУА|T|Т)$/i;
+const UNIT_MAP = { кг: 'кг', гр: 'г', г: 'г', мл: 'мл', л: 'л', шт: 'шт', дана: 'шт', литр: 'л' };
+export function fmtSize(v, unit) { return `${String(Math.round(v * 1000) / 1000).replace('.', ',')} ${unit}`; }
+
+export function prettyLocal(raw) {
+  let s = String(raw || '').replace(/\s+/g, ' ').trim();
+  s = s.replace(/^\d{6,14}\s+/, '');
+  for (let i = 0; i < 3; i++) s = s.replace(PACK_END, '');
+  // граммовка/объём: «75ГР», «2КГ», «925МЛ», «720 Г», «10 ДАНА»
+  let size = null;
+  const re = new RegExp(`(\\d+(?:[.,]\\d+)?)\\s*(кг|гр|г|мл|л|шт|дана|литр)(?![${LET}])`, 'i');
+  const m = s.match(re);
+  if (m) {
+    size = fmtSize(parseFloat(m[1].replace(',', '.')), UNIT_MAP[m[2].toLowerCase()]);
+    s = (s.slice(0, m.index) + ' ' + s.slice(m.index + m[0].length)).replace(/\s+/g, ' ').trim();
+  }
+  s = s.replace(new RegExp(`\\s+(?:кг|КГ)$`), '').replace(/\s+/g, ' ').trim();
+  for (let i = 0; i < 2; i++) s = s.replace(PACK_END, '');
+  // ВСЕ ЗАГЛАВНЫЕ → нормальный регистр, латинские слова с большой буквы
+  if (s && s === s.toUpperCase()) {
+    s = s.toLowerCase().split(' ').map((w) => (/^[A-Za-z][A-Za-z0-9&'.-]*$/.test(w) ? w[0].toUpperCase() + w.slice(1) : w)).join(' ');
+  }
+  s = s.replace(/^[^\wА-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі]+/, '');
+  if (s) s = s[0].toUpperCase() + s.slice(1);
+  return size ? `${s}, ${size}` : s;
+}
