@@ -135,3 +135,11 @@ export async function fetchOfd(qr) {
   if (error) throw error;
   return data;
 }
+
+export async function normalizeNames(names) {
+  if (!cloud.sb || !cloud.user) throw new Error('Нужно войти в аккаунт (Ещё → Облако)');
+  const { data, error } = await cloud.sb.functions.invoke('normalize-items', { body: { names } });
+  if (error) throw new Error('Функция normalize-items не отвечает. Проверь, что она добавлена в Supabase.');
+  if (!data?.ok) throw new Error(data?.error || 'ИИ не вернул ответ');
+  return data.items;
+}
