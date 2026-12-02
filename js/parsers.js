@@ -93,24 +93,74 @@ export async function decodeQRFromImage(img) {
 }
 
 // ---------- OCR чека (Tesseract, на устройстве) ----------
+// Перед распознаванием: увеличиваем, переводим в серый и растягиваем контраст — чековая лента бледная.
+async function prepareForOcr(blob) {
+  try {
+    const bmp = await createImageBitmap(blob);
+    const k = Math.min(2.2, 2000 / Math.max(bmp.width, 1));
+    const w = Math.round(bmp.width * Math.max(1, k)), h = Math.round(bmp.height * Math.max(1, k));
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(bmp, 0, 0, w, h);
+    const img = ctx.getImageData(0, 0, w, h), d = img.data;
+    let lo = 255, hi = 0;
+    for (let i = 0; i < d.length; i += 4) { const g = (d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) | 0; d[i] = g; if (g < lo) lo = g; if (g > hi) hi = g; }
+    const span = Math.max(40, hi - lo);
+    for (let i = 0; i < d.length; i += 4) { const v = Math.max(0, Math.min(255, ((d[i] - lo) / span) * 255)); d[i] = d[i + 1] = d[i + 2] = v; }
+    ctx.putImageData(img, 0, 0);
+    return await new Promise((res) => c.toBlob((x) => res(x || blob), 'image/png'));
+  } catch { return blob; }
+}
+
 export async function ocrImage(blob, onProgress) {
   await loadScript('tesseract');
+  const prepared = await prepareForOcr(blob);
   const worker = await window.Tesseract.createWorker(['rus', 'eng'], 1, {
     logger: (m) => { if (m.status === 'recognizing text' && onProgress) onProgress(m.progress); },
   });
   try {
-    const { data } = await worker.recognize(blob);
+    const { data } = await worker.recognize(prepared);
     return data.text || '';
   } finally { await worker.terminate(); }
 }
 
+// ---------- Разбор текста чека (из OCR или вставленного) ----------
+const qtyNum = (s) => { const v = parseFloat(String(s).replace(/\s/g, '').replace(',', '.')); return isNaN(v) ? NaN : v; };
+const SKIP = /итог|всего|сдач|налич|безналич|банков|оплат|ндс|налог|фискал|чек\b|касс|смен|\bбин\b|икн|ккм|рнм|адрес|www|http|кассир|получен|номер|признак|скидк|округл|барлы|жиыны|төлем|қызмет|продажа|приход|товар\b|наименование|кол-во|цена\b|сумма\b|ТОО|ИП\b/i;
+const UNIT = '(?:шт|кг|л|уп|г|гр|м|пач|бут|дана|литр)';
+// «2 x 520,00 [= 1040,00]»
+const RE_QP = new RegExp(`(\\d+(?:[.,]\\d+)?)\\s*(?:\\(?\\s*(${UNIT})\\.?\\s*\\)?)?\\s*[xх×*]\\s*(\\d[\\d ]*[.,]\\d{1,2})(?:\\s*(?:=|₸|тг|\\s)\\s*(\\d[\\d ]*[.,]\\d{1,2}))?`, 'i');
+// «520,00 x 2 [шт] [= 1040,00]»
+const RE_PQ = new RegExp(`(\\d[\\d ]*[.,]\\d{2})\\s*[xх×*]\\s*(\\d+(?:[.,]\\d{1,3})?)\\s*(?:\\(?\\s*(${UNIT})\\.?\\s*\\)?)?(?:\\s*(?:=|₸|тг|\\s)\\s*(\\d[\\d ]*[.,]\\d{1,2}))?`, 'i');
+
+function matchQtyPrice(line) {
+  const out = [];
+  let m = line.match(RE_QP);
+  if (m) {
+    const qty = qtyNum(m[1]), price = parseAmount(m[3]), sum = m[4] ? parseAmount(m[4]) : null;
+    out.push({ index: m.index, qty, price, sum, unit: m[2] || null, fit: sum ? Math.abs(qty * price - sum) < 0.06 * Math.max(1, sum) : true });
+  }
+  m = line.match(RE_PQ);
+  if (m) {
+    const price = parseAmount(m[1]), qty = qtyNum(m[2]), sum = m[4] ? parseAmount(m[4]) : null;
+    out.push({ index: m.index, qty, price, sum, unit: m[3] || null, fit: sum ? Math.abs(qty * price - sum) < 0.06 * Math.max(1, sum) : true, swapped: true });
+  }
+  const good = out.filter((c) => c.fit && c.qty > 0 && c.price > 0 && c.qty < 5000);
+  if (!good.length) return null;
+  return good.find((c) => c.sum) || good[0];
+}
+
+const cleanName = (s) => s.replace(/^\s*\d{1,3}\s*[.)]\s*/, '').replace(/[|_=]+/g, ' ').replace(/\s+/g, ' ').trim();
+const isNameLike = (s) => /[A-Za-zА-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі]{3,}/.test(s) && !SKIP.test(s);
+
 export function parseReceiptText(text) {
-  const lines = text.split(/\n/).map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const lines = String(text).split(/\r?\n/).map((l) => l.replace(/[  ]/g, ' ').replace(/\s+/g, ' ').trim()).filter(Boolean);
   const res = { merchant: null, amount: null, date: null, items: [] };
   const NUM = '(\\d[\\d ]*[.,]\\d{2})';
 
-  // магазин: первая содержательная строка (часто ТОО/ИП)
-  const org = lines.find((l) => /(ТОО|ИП|АО|TOO|LLP)\b/i.test(l)) || lines.find((l) => /[A-Za-zА-Яа-я]{3,}/.test(l) && !/чек|кассир|бин|ккм|рнм/i.test(l));
+  // магазин
+  const org = lines.slice(0, 12).find((l) => /(ТОО|ИП|АО|TOO|LLP)\b/i.test(l))
+    || lines.slice(0, 8).find((l) => /[A-Za-zА-Яа-я]{3,}/.test(l) && !/чек|кассир|бин|икн|ккм|рнм|фискал|www|http/i.test(l) && !/\d[.,]\d{2}/.test(l));
   if (org) res.merchant = org.replace(/^(ТОО|ИП|АО|TOO)\s*/i, '').replace(/["«»]/g, '').trim().slice(0, 60);
 
   // итог
@@ -120,23 +170,43 @@ export function parseReceiptText(text) {
   }
   // дата
   for (const l of lines) {
-    const m = l.match(/(\d{2})[./](\d{2})[./](\d{2,4})[ ,]+(\d{2}):(\d{2})/) || l.match(/(\d{2})[./](\d{2})[./](\d{4})/);
-    if (m) { res.date = parseDate(m[0]); break; }
+    const m = l.match(/(\d{2})[./-](\d{2})[./-](\d{4}|\d{2})[ ,T]+(\d{2}):(\d{2})/) || l.match(/(\d{2})[./-](\d{2})[./-](\d{4})/);
+    if (m) { const d = parseDate(m[0]); if (d && !isNaN(d)) { res.date = d; break; } }
   }
-  // позиции: «Название» + следующая строка «1 (шт) x 250,00 = 250,00», либо всё в одной строке
-  const qtyRe = new RegExp(`(\\d+(?:[.,]\\d+)?)\\s*(?:\\(?\\s*(шт|кг|л|уп|г)\\.?\\s*\\)?)?\\s*[xх×*]\\s*${NUM}\\s*=?\\s*${NUM}?`, 'i');
+
+  // позиции, способ 1: «кол-во × цена» в этой или следующей строке от названия
   for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(qtyRe);
-    if (!m) continue;
-    let name = lines[i].slice(0, m.index).replace(/^\d+[.)]\s*/, '').trim();
-    if (name.length < 3 && i > 0) name = lines[i - 1].replace(/^\d+[.)]\s*/, '').trim();
-    if (!name || /итог|всего|сдача|наличн|оплат/i.test(name)) continue;
-    const qty = parseAmount(m[1]) || 1;
-    const price = parseAmount(m[3]);
-    const total = m[4] ? parseAmount(m[4]) : price * qty;
-    if (price > 0) res.items.push({ name: name.slice(0, 80), qty, unit: m[2] || null, price, total });
+    const c = matchQtyPrice(lines[i]);
+    if (!c) continue;
+    let name = cleanName(lines[i].slice(0, c.index));
+    for (let k = 1; (name.length < 3 || !isNameLike(name)) && k <= 2 && i - k >= 0; k++) {
+      const prev = cleanName(lines[i - k]);
+      if (isNameLike(prev)) { name = prev; break; }
+    }
+    if (!isNameLike(name)) continue;
+    const total = c.sum || Math.round(c.price * c.qty * 100) / 100;
+    res.items.push({ name: name.slice(0, 80), qty: c.qty, unit: c.unit, price: c.price, total });
   }
+
+  // способ 2 (если первый ничего не дал): «Название ... 299,00» — по одной позиции в строке, количество 1
+  if (!res.items.length) {
+    for (const l of lines) {
+      const m = l.match(/^(.*?[A-Za-zА-Яа-яЁё][^\d]{0,3}.*?)\s+(\d[\d ]*[.,]\d{2})\s*(?:₸|тг|T)?$/);
+      if (!m) continue;
+      const name = cleanName(m[1]);
+      if (!isNameLike(name) || name.length < 3) continue;
+      const price = parseAmount(m[2]);
+      if (price > 0) res.items.push({ name: name.slice(0, 80), qty: 1, unit: null, price, total: price });
+    }
+  }
+  if (!res.amount && res.items.length) res.amount = Math.round(res.items.reduce((s, i) => s + i.total, 0) * 100) / 100;
   return res;
+}
+
+// Ссылка из QR, если её вставили вместе с текстом
+export function findFiscalLink(text) {
+  const m = String(text).match(/https?:\/\/[^\s"'<>]+[?&](?:i|s|t|f)=[^\s"'<>]+/i);
+  return m ? m[0].replace(/&amp;/g, '&') : null;
 }
 
 // ---------- Выписки ----------
@@ -293,4 +363,4 @@ export async function parseStatement(file) {
   return { bank, rows };
 }
 
-export const _test = { parseKaspiLines, parseGenericLines, parseTable, parseCSV, parseReceiptText, parseFiscalQR, parseAmount };
+export const _test = { parseKaspiLines, parseGenericLines, parseTable, parseCSV, parseReceiptText, parseFiscalQR, parseAmount, findFiscalLink };
