@@ -270,3 +270,5 @@ button.row:active,label.row:active{background:var(--fill)}
 .paste-area{width:100%;min-height:240px;border:1px solid var(--line);background:var(--card);border-radius:14px;padding:12px;font:14px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink);resize:vertical;outline:0}
 .paste-area:focus{border-color:var(--accent)}
 .add-opt:last-child:nth-child(odd){grid-column:1/-1;min-height:84px}
+.sub-h-row{display:flex;align-items:center;justify-content:space-between}
+.small-link{display:inline-flex;align-items:center;gap:4px;font-size:13px;font-weight:600;padding:2px 0}
